@@ -109,6 +109,75 @@ def engine_checks(expected: dict, work: Path) -> None:
           json.dumps(miss_low["metrics"]))
 
 
+def spill_cap_checks(expected: dict, work: Path) -> None:
+    from app.reassembly import SpillQuotaExceeded, ReassemblyEngine
+
+    # --- capped staging file: identical results/metrics to uncapped run ---
+    plain = process_pcap_file(SAMPLES / "complete.pcap", 0, work / "cap-plain")
+    capped = process_pcap_file(
+        SAMPLES / "complete.pcap", 0, work / "cap-capped", max_spill_bytes=10000
+    )
+    same_metrics = all(
+        capped["metrics"][k] == plain["metrics"][k]
+        for k in (
+            "pending_memory_peak_bytes",
+            "pending_memory_settled_peak_bytes",
+            "fragment_extra_disk_written_bytes",
+            "pcap_packets_read",
+        )
+    )
+    check("spill-cap: completed/missing identical to uncapped run",
+          capped["completed"] == plain["completed"] and capped["missing"] == plain["missing"])
+    check("spill-cap: original metrics unchanged at same memory cap", same_metrics,
+          json.dumps(capped["metrics"]))
+    check("spill-cap: staging peak within cap and > 0, no relocation",
+          0 < capped["metrics"]["staging_file_peak_bytes"] <= 10000
+          and capped["metrics"]["staging_relocated_bytes"] == 0,
+          json.dumps(capped["metrics"]))
+    check("spill-cap: staging file removed after request",
+          not list((work / "cap-capped").glob("*")))
+
+    # --- uncapped run reports zero staging metrics -----------------------
+    check("spill-cap: uncapped run reports zero staging metrics",
+          plain["metrics"]["staging_file_peak_bytes"] == 0
+          and plain["metrics"]["staging_relocated_bytes"] == 0)
+
+    # --- fragmented free space forces compaction -------------------------
+    def feed(engine, gid, fragments):
+        key = (f"10.0.0.{gid}", f"10.0.9.{gid}", 1000 + gid)
+        for start, size, more in fragments:
+            engine.process_fragment(key, start, bytes([gid % 256]) * size, more)
+
+    engine = ReassemblyEngine(work / "cap-compact", max_pending_bytes=0, max_spill_bytes=2000)
+    feed(engine, 1, [(0, 100, True), (100, 100, False)])
+    feed(engine, 2, [(0, 300, True)])
+    feed(engine, 3, [(0, 200, True), (200, 200, False)])
+    feed(engine, 4, [(0, 150, True)])
+    feed(engine, 5, [(0, 80, True), (80, 80, False)])
+    check("spill-cap: fragmented free holes present before compaction",
+          engine.staging.free_slots == [[162, 62], [536, 212]])
+    engine.staging.cap = 800
+    feed(engine, 2, [(300, 248, False)])
+    compact_report = engine.build_report()
+    check("spill-cap: compaction rewrites exactly the live fragment payload bytes",
+          compact_report["metrics"]["staging_relocated_bytes"] == 450
+          and compact_report["metrics"]["staging_file_peak_bytes"] == 748
+          and engine.staging.length == 734,
+          json.dumps(compact_report["metrics"]))
+    engine.cleanup_spill()
+
+    # --- genuine exhaustion aborts the whole request ---------------------
+    tight = ReassemblyEngine(work / "cap-tight", max_pending_bytes=0, max_spill_bytes=500)
+    raised = False
+    try:
+        feed(tight, 9, [(0, 600, False)])
+    except SpillQuotaExceeded:
+        raised = True
+    tight.cleanup_spill()
+    check("spill-cap: exhausted quota raises SpillQuotaExceeded and cleans staging",
+          raised and not list((work / "cap-tight").glob("*")))
+
+
 def http_checks(work: Path) -> None:
     try:
         from fastapi.testclient import TestClient
@@ -186,6 +255,34 @@ def http_checks(work: Path) -> None:
     )
     check("http: garbage upload -> 400", r.status_code == 400, f"status={r.status_code}")
 
+    # --- spill byte cap via the API --------------------------------------
+    r = client.post(
+        "/api/v1/pcap/reassemble",
+        files={"file": ("complete.pcap", complete, "application/vnd.tcpdump.pcap")},
+        data={"max_pending_bytes": "0", "max_spill_bytes": "10000"},
+    )
+    cap_body = r.json() if r.status_code == 200 else {}
+    check("http: spill cap form -> 200, peak within cap, results intact",
+          r.status_code == 200
+          and cap_body.get("max_spill_bytes") == 10000
+          and 0 < cap_body["metrics"]["staging_file_peak_bytes"] <= 10000
+          and cap_body["reassembled_count"] == 2, r.text[:300])
+    (RESULTS / "selftest-04-spill-cap.json").write_text(
+        json.dumps(cap_body, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    r = client.post(
+        "/api/v1/pcap/reassemble?max_pending_bytes=0&max_spill_bytes=256",
+        files={"file": ("complete.pcap", complete, "application/vnd.tcpdump.pcap")},
+    )
+    check("http: spill cap too small -> 507", r.status_code == 507, f"status={r.status_code}")
+
+    r = client.post(
+        "/api/v1/pcap/reassemble",
+        files={"file": ("complete.pcap", complete, "application/vnd.tcpdump.pcap")},
+        data={"max_spill_bytes": "-2"},
+    )
+    check("http: negative spill cap -> 422", r.status_code == 422, f"status={r.status_code}")
+
 
 EXPECTED_MISSING = [{"src": "10.20.0.5", "dst": "10.20.0.6", "ip_id": 4004}]
 
@@ -199,6 +296,7 @@ def main() -> int:
 
     try:
         engine_checks(expected, work)
+        spill_cap_checks(expected, work)
         http_checks(work)
     except Exception:  # noqa: BLE001
         traceback.print_exc()

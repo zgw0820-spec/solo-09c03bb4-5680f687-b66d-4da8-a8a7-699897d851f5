@@ -87,5 +87,40 @@ curl -sS -o "$OUT_DIR/05_invalid_limit.json" -w "HTTP status: %{http_code}\n" \
   -F "max_pending_bytes=-1" || true
 pretty < "$OUT_DIR/05_invalid_limit.json" || true
 
+# 6) 分片溢写字节上限（单暂存文件 + 空间复用）：
+#    max_pending_bytes=0 让每个分片都落盘；complete.pcap 全部分片记录共需
+#    7216 载荷字节 + 12 字节/记录的头，报文 A（5 片 = 4268 字节）先重组完成、
+#    释放其暂存槽位，报文 B 的分片随后复用这些槽位 —— 暂存文件长度峰值停在
+#    4268 而不是累计增长，staging_relocated_bytes=0（复用空槽，无需搬移）。
+post 06_spill_cap_reuse \
+  -X POST "$BASE_URL/api/v1/pcap/reassemble" \
+  -F "file=@$SAMPLES/complete.pcap;type=application/vnd.tcpdump.pcap" \
+  -F "max_pending_bytes=0" \
+  -F "max_spill_bytes=4300"
+
+# 7) 额度确实放不下：256 字节的暂存上限连第一个 1024 字节分片记录（1036 字节）
+#    都装不下 -> HTTP 507，整次分析失败，本次暂存被清理、原 PCAP 保留。
+echo
+echo "========================================================================"
+echo ">> 07_spill_cap_exceeded (expected HTTP 507)"
+echo "========================================================================"
+curl -sS -o "$OUT_DIR/07_spill_cap_exceeded.json" -w "HTTP status: %{http_code}\n" \
+  -X POST "$BASE_URL/api/v1/pcap/reassemble" \
+  -F "file=@$SAMPLES/complete.pcap;type=application/vnd.tcpdump.pcap" \
+  -F "max_pending_bytes=0" \
+  -F "max_spill_bytes=256" || true
+pretty < "$OUT_DIR/07_spill_cap_exceeded.json" || true
+
+# 8) 非法溢写上限（负数）-> 422。
+echo
+echo "========================================================================"
+echo ">> 08_invalid_spill_cap (expected HTTP 422)"
+echo "========================================================================"
+curl -sS -o "$OUT_DIR/08_invalid_spill_cap.json" -w "HTTP status: %{http_code}\n" \
+  -X POST "$BASE_URL/api/v1/pcap/reassemble" \
+  -F "file=@$SAMPLES/complete.pcap;type=application/vnd.tcpdump.pcap" \
+  -F "max_spill_bytes=-2" || true
+pretty < "$OUT_DIR/08_invalid_spill_cap.json" || true
+
 echo
 echo "All demo requests finished. Responses saved under: $OUT_DIR"

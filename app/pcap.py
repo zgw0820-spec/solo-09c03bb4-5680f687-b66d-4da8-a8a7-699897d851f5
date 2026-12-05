@@ -118,10 +118,15 @@ def process_pcap_file(
     pcap_path: Path | str,
     max_pending_bytes: Optional[int],
     spill_dir: Path | str,
+    max_spill_bytes: Optional[int] = None,
 ) -> dict:
     """Read the saved PCAP packet-by-packet with dpkt and run reassembly."""
     pcap_path = Path(pcap_path)
-    engine = ReassemblyEngine(spill_dir=spill_dir, max_pending_bytes=max_pending_bytes)
+    engine = ReassemblyEngine(
+        spill_dir=spill_dir,
+        max_pending_bytes=max_pending_bytes,
+        max_spill_bytes=max_spill_bytes,
+    )
 
     handle, reader = _open_reader(pcap_path)
     try:
@@ -161,5 +166,8 @@ def process_pcap_file(
             ) from exc
     finally:
         handle.close()
+        # Staging/spill files are transient per-request storage; the API layer
+        # also removes the whole spill directory as a defensive fallback.
+        engine.cleanup_spill()
 
     return engine.build_report()

@@ -16,29 +16,52 @@ Memory accounting contract
   pending-reassembly payload still resident in memory immediately after a
   packet has been read.
 * When ``max_pending_bytes`` is set and a checkpoint exceeds it, whole groups
-  are evicted to per-request spill files on disk (length-prefixed records).
-  Every evicted/straight-spilled chunk byte is accumulated in
+  are evicted to spill storage on disk (length-prefixed records).  Every
+  evicted/straight-spilled chunk byte is accumulated in
   ``spill_disk_bytes`` ("fragment extra bytes written to disk"); the counter
   is cumulative and is never reduced when a group is later reassembled.
 * The limit never drops data: eviction is only an offload mechanism.  A single
   fragment larger than the limit is counted in the peak and then spilled; all
   complete groups are still restored.
+
+Disk-spill cap contract (``max_spill_bytes``)
+---------------------------------------------
+Without a disk cap every evicted group gets its own spill file (one inode per
+group).  When ``max_spill_bytes`` is set, *all* groups share exactly one
+staging file (``staging.bin``) whose length never exceeds the cap:
+
+* records are ``!III(group_id, start, length) + payload`` and are allocated
+  from freed slots first (first fit), so space released by a reassembled group
+  is reused by later fragments even when the free space is fragmented;
+* when no individual free slot fits the next record but the sum of all free
+  space fits, the live records are compacted to the front of the file (one
+  temporary file + atomic replace) and the payload bytes rewritten during
+  compaction are counted in ``relocated_payload_bytes``;
+* when the live bytes plus the new record genuinely exceed the cap,
+  :class:`SpillQuotaExceeded` is raised so the whole request can fail cleanly.
 """
 
 from __future__ import annotations
 
 import hashlib
+import os
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
 #: (source dotted-IPv4, destination dotted-IPv4, IP identification)
 GroupKey = Tuple[str, str, int]
 
 _UDP_HEADER = struct.Struct("!HHHH")
-#: Spill record header: fragment start offset (bytes) + chunk length (bytes).
+#: Legacy per-group spill record header: fragment start offset + chunk length.
 _RECORD_HEADER = struct.Struct("!II")
+#: Shared staging-file record header: group id, fragment start, chunk length.
+_STAGING_HEADER = struct.Struct("!III")
+
+
+class SpillQuotaExceeded(RuntimeError):
+    """Raised when the capped staging file cannot hold the next spill record."""
 
 
 @dataclass
@@ -46,11 +69,13 @@ class GroupState:
     key: GroupKey
     #: Fragment chunks still resident in RAM, keyed by fragment start offset.
     mem_chunks: Dict[int, bytes] = field(default_factory=dict)
-    #: Start offsets whose records have been written to the spill file.
+    #: Start offsets whose records have been written to spill storage.
     spilled_starts: set = field(default_factory=set)
     #: All accepted start offsets (memory + spill) used for duplicate detection.
     known_starts: set = field(default_factory=set)
     spill_path: Optional[Path] = None
+    #: Numeric id used inside the shared capped staging file.
+    staging_gid: Optional[int] = None
     #: Full reassembled IP-payload length, learned from the MF=0 fragment.
     total_payload_len: Optional[int] = None
 
@@ -81,15 +106,182 @@ class ReassembledMessage:
         }
 
 
+class StagingFile:
+    """A single length-capped spill file shared by every fragment group.
+
+    The file is a sequence of fixed-header records separated, over time, by
+    freed holes.  Holes are tracked as free slots and reused before the file
+    is extended; when free space is too fragmented to hold a new record, live
+    records are compacted to the front of the file.
+    """
+
+    def __init__(self, path: Path | str, max_bytes: int):
+        if max_bytes < 0:
+            raise ValueError("max_spill_bytes must be a non-negative integer")
+        self.path = Path(path)
+        self.cap = max_bytes
+        #: Current logical file length (bytes 0..length are allocated).
+        self.length = 0
+        #: High-water mark of the file length across the whole request.
+        self.peak_length = 0
+        #: Free holes inside the file: ``[offset, size]`` kept sorted by offset.
+        self.free_slots: List[List[int]] = []
+        #: gid -> fragment start -> (file offset, on-disk record size).
+        self.records: Dict[int, Dict[int, Tuple[int, int]]] = {}
+        #: Fragment payload bytes rewritten while compacting fragmented space.
+        self.relocated_payload_bytes = 0
+
+    # ------------------------------------------------------------- allocation
+    def _insert_free_slot(self, offset: int, size: int) -> None:
+        """Return a free hole to the pool, coalescing adjacent neighbours."""
+        self.free_slots.append([offset, size])
+        self.free_slots.sort(key=lambda slot: slot[0])
+        merged: List[List[int]] = []
+        for slot in self.free_slots:
+            if merged and merged[-1][0] + merged[-1][1] == slot[0]:
+                merged[-1][1] += slot[1]
+            else:
+                merged.append(list(slot))
+        self.free_slots = merged
+
+    def _alloc(self, need: int) -> Optional[int]:
+        """Reserve ``need`` bytes; return the offset or ``None`` if no room.
+
+        First fit over the address-ordered free list: deterministic, and it
+        preserves large tail holes so that small records naturally leave
+        scattered, separately-reusable free space behind them.
+        """
+        for index, (offset, size) in enumerate(self.free_slots):
+            if size >= need:
+                self.free_slots.pop(index)
+                if size > need:
+                    self._insert_free_slot(offset + need, size - need)
+                return offset
+
+        # No reusable hole: extend the file tail while the cap allows it.
+        if self.length + need <= self.cap:
+            offset = self.length
+            self.length += need
+            if self.length > self.peak_length:
+                self.peak_length = self.length
+            return offset
+        return None
+
+    def live_bytes(self) -> int:
+        return sum(size for per_group in self.records.values() for _, size in per_group.values())
+
+    # ------------------------------------------------------------------ writes
+    def write_record(self, gid: int, start: int, data: bytes) -> None:
+        """Persist one fragment record, reusing holes / compacting as needed."""
+        need = _STAGING_HEADER.size + len(data)
+        if need > self.cap:
+            # A record this size can never fit, regardless of free space.
+            raise SpillQuotaExceeded(
+                f"spill cap {self.cap} bytes cannot hold a {need}-byte fragment record"
+            )
+
+        offset = self._alloc(need)
+        if offset is None and self.live_bytes() + need <= self.cap:
+            # The bytes fit in aggregate but free space is fragmented: compact.
+            self._compact()
+            offset = self._alloc(need)
+        if offset is None:
+            raise SpillQuotaExceeded(
+                f"spill cap exhausted: cap={self.cap} live={self.live_bytes()} "
+                f"next_record={need} file_length={self.length}"
+            )
+
+        if not self.path.exists():
+            self.path.touch()
+        try:
+            with self.path.open("r+b") as handle:
+                handle.seek(offset)
+                handle.write(_STAGING_HEADER.pack(gid, start, len(data)))
+                handle.write(data)
+        except OSError as exc:  # pragma: no cover - real volume failures
+            raise OSError(f"staging file write failed at {self.path}: {exc}") from exc
+
+        self.records.setdefault(gid, {})[start] = (offset, need)
+
+    def _compact(self) -> None:
+        """Rewrite all live records to the front, reclaiming fragmented holes."""
+        live: List[Tuple[int, int, int, int]] = []
+        relocated = 0
+        for gid in sorted(self.records):
+            for start in sorted(self.records[gid]):
+                file_offset, record_size = self.records[gid][start]
+                live.append((gid, start, file_offset, record_size))
+                relocated += record_size - _STAGING_HEADER.size
+
+        tmp_path = self.path.with_name(self.path.name + ".compact")
+        new_records: Dict[int, Dict[int, Tuple[int, int]]] = {}
+        position = 0
+        with self.path.open("rb") as src, tmp_path.open("wb") as dst:
+            for gid, start, old_offset, record_size in live:
+                src.seek(old_offset)
+                blob = src.read(record_size)
+                dst.write(blob)
+                new_records.setdefault(gid, {})[start] = (position, record_size)
+                position += record_size
+        os.replace(tmp_path, self.path)
+
+        self.records = new_records
+        self.length = position
+        # Everything before ``length`` is live again; tail room is implicit.
+        self.free_slots = []
+        self.relocated_payload_bytes += relocated
+
+    # ----------------------------------------------------------------- release
+    def release_group(self, gid: int) -> None:
+        """Free every record of a reassembled group for later reuse."""
+        per_group = self.records.pop(gid, None)
+        if not per_group:
+            return
+        for offset, record_size in per_group.values():
+            self._insert_free_slot(offset, record_size)
+
+    def iter_group(self, gid: int) -> Iterator[Tuple[int, bytes]]:
+        """Yield ``(fragment_start, payload)`` pairs stored for one group."""
+        per_group = self.records.get(gid)
+        if not per_group:
+            return
+        with self.path.open("rb") as handle:
+            for start in sorted(per_group):
+                file_offset, record_size = per_group[start]
+                handle.seek(file_offset)
+                blob = handle.read(record_size)
+                _gid, stored_start, payload_length = _STAGING_HEADER.unpack_from(blob, 0)
+                payload = blob[_STAGING_HEADER.size : _STAGING_HEADER.size + payload_length]
+                yield stored_start, payload
+
+    def cleanup(self) -> None:
+        """Remove the staging file and any compaction temp file."""
+        for path in (self.path, self.path.with_name(self.path.name + ".compact")):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+
+
 class ReassemblyEngine:
     """Stateful reassembly session for one uploaded PCAP."""
 
-    def __init__(self, spill_dir: Path | str, max_pending_bytes: Optional[int] = None):
+    def __init__(
+        self,
+        spill_dir: Path | str,
+        max_pending_bytes: Optional[int] = None,
+        max_spill_bytes: Optional[int] = None,
+    ):
         if max_pending_bytes is not None and max_pending_bytes < 0:
             raise ValueError("max_pending_bytes must be a non-negative integer")
+        if max_spill_bytes is not None and max_spill_bytes < 0:
+            raise ValueError("max_spill_bytes must be a non-negative integer")
         self.spill_dir = Path(spill_dir)
         self.spill_dir.mkdir(parents=True, exist_ok=True)
         self.max_pending_bytes = max_pending_bytes
+        self.max_spill_bytes = max_spill_bytes
 
         self.groups: Dict[GroupKey, GroupState] = {}
         self.completed: List[ReassembledMessage] = []
@@ -110,6 +302,14 @@ class ReassemblyEngine:
         # Current resident pending bytes (maintained incrementally).
         self.memory_bytes = 0
 
+        # Single shared, length-capped staging file (None = legacy per-group files).
+        self.staging: Optional[StagingFile] = (
+            StagingFile(self.spill_dir / "staging.bin", max_spill_bytes)
+            if max_spill_bytes is not None
+            else None
+        )
+        self._next_gid = 0
+
     # ------------------------------------------------------------------ memory
     def checkpoint(self) -> None:
         """Take the "bytes still pending in memory after a packet" measurement."""
@@ -121,23 +321,30 @@ class ReassemblyEngine:
         return self.spill_dir / f"frag-{digest}.bin"
 
     def _append_spill_record(self, group: GroupState, start: int, data: bytes) -> bool:
-        """Append one length-prefixed fragment record to the group spill file."""
-        if group.spill_path is None:
-            group.spill_path = self._spill_path_for(group.key)
-        try:
-            with group.spill_path.open("ab") as handle:
-                handle.write(_RECORD_HEADER.pack(start, len(data)))
-                handle.write(data)
-        except OSError:
-            # Disk unavailable: caller keeps the chunk resident instead.
-            return False
+        """Append one length-prefixed fragment record to spill storage."""
+        if self.staging is not None:
+            if group.staging_gid is None:
+                group.staging_gid = self._next_gid
+                self._next_gid += 1
+            # May raise SpillQuotaExceeded: the whole request must fail.
+            self.staging.write_record(group.staging_gid, start, data)
+        else:
+            if group.spill_path is None:
+                group.spill_path = self._spill_path_for(group.key)
+            try:
+                with group.spill_path.open("ab") as handle:
+                    handle.write(_RECORD_HEADER.pack(start, len(data)))
+                    handle.write(data)
+            except OSError:
+                # Disk unavailable: caller keeps the chunk resident instead.
+                return False
         group.spilled_starts.add(start)
         self.spill_disk_bytes += len(data)
         self.spill_records += 1
         return True
 
     def _evict_group(self, group: GroupState) -> int:
-        """Move all resident chunks of one group to its spill file.
+        """Move all resident chunks of one group to spill storage.
 
         Returns the number of bytes successfully offloaded.
         """
@@ -161,11 +368,11 @@ class ReassemblyEngine:
             candidates = [g for g in self.groups.values() if g.mem_chunks]
             if not candidates:
                 break
-            # Largest resident group first minimises the number of spill files;
-            # the key tie-break makes eviction deterministic.
+            # Largest resident group first minimises eviction churn; the key
+            # tie-break makes eviction deterministic.
             target = max(candidates, key=lambda g: (g.resident_bytes(), g.key))
             if self._evict_group(target) == 0:
-                # Disk write failure: cannot relieve memory; keep correctness.
+                # Legacy disk write failure: cannot relieve memory; keep correctness.
                 break
 
     # ------------------------------------------------------------- ingestion
@@ -221,6 +428,12 @@ class ReassemblyEngine:
     # ------------------------------------------------------------ reassembly
     def _collect_chunks(self, group: GroupState) -> Dict[int, bytes]:
         chunks: Dict[int, bytes] = dict(group.mem_chunks)
+        if self.staging is not None:
+            if group.staging_gid is not None:
+                for start, payload in self.staging.iter_group(group.staging_gid):
+                    chunks[start] = payload
+            return chunks
+
         path = group.spill_path
         if path is not None and path.exists():
             raw = path.read_bytes()
@@ -276,20 +489,34 @@ class ReassemblyEngine:
         self.memory_bytes -= group.resident_bytes()
         group.mem_chunks.clear()
         self.groups.pop(group.key, None)
-        if group.spill_path is not None:
+        if self.staging is not None:
+            if group.staging_gid is not None:
+                # The staging slots become free holes reusable by later groups.
+                self.staging.release_group(group.staging_gid)
+        elif group.spill_path is not None:
             try:
                 group.spill_path.unlink()
             except OSError:
                 pass
         return message
 
-    # ----------------------------------------------------------------- report
+    # ----------------------------------------------------------------- cleanup
+    def cleanup_spill(self) -> None:
+        """Remove transient spill storage (the original PCAP is never touched)."""
+        if self.staging is not None:
+            self.staging.cleanup()
+
+    # ------------------------------------------------------------------ report
     def build_report(self) -> dict:
         completed = sorted(self.completed, key=lambda m: (m.src, m.dst, m.ip_id))
         missing = [
             {"src": key[0], "dst": key[1], "ip_id": key[2]}
             for key in sorted(self.groups.keys(), key=lambda k: (k[0], k[1], k[2]))
         ]
+        staging_peak = self.staging.peak_length if self.staging is not None else 0
+        staging_relocated = (
+            self.staging.relocated_payload_bytes if self.staging is not None else 0
+        )
         return {
             "packets_read": self.packets_read,
             "fragment_packets_seen": self.fragment_packets_seen,
@@ -304,11 +531,18 @@ class ReassemblyEngine:
                 "pending_memory_settled_peak_bytes": self.peak_settled_memory_bytes,
                 "fragment_extra_disk_written_bytes": self.spill_disk_bytes,
                 "pcap_packets_read": self.packets_read,
+                "staging_file_peak_bytes": staging_peak,
+                "staging_relocated_bytes": staging_relocated,
             },
             "accounting": {
                 "max_pending_bytes": self.max_pending_bytes,
+                "max_spill_bytes": self.max_spill_bytes,
                 "resident_pending_bytes_at_end": self.memory_bytes,
                 "spill_records_written": self.spill_records,
                 "groups_evicted_to_disk": self.evicted_groups,
+                "staging_file_used": self.staging is not None,
+                "staging_live_bytes_at_end": (
+                    self.staging.live_bytes() if self.staging is not None else 0
+                ),
             },
         }

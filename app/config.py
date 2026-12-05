@@ -28,5 +28,10 @@ SPILL_ROOT = DATA_DIR / "spill"
 #: None means unlimited (all fragments stay in RAM).
 DEFAULT_MAX_PENDING_BYTES = _optional_int("DEFAULT_MAX_PENDING_BYTES")
 
+#: Default per-request staging-file byte cap when the caller does not supply
+#: ``max_spill_bytes``.  None keeps the legacy behaviour of one spill file per
+#: fragment group with no length cap.
+DEFAULT_MAX_SPILL_BYTES = _optional_int("DEFAULT_MAX_SPILL_BYTES")
+
 #: Maximum accepted upload size in bytes (default 100 MiB).
 MAX_UPLOAD_BYTES = _optional_int("MAX_UPLOAD_BYTES", 100 * 1024 * 1024) or 100 * 1024 * 1024
