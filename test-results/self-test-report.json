@@ -1,0 +1,122 @@
+{
+  "total": 23,
+  "passed": 23,
+  "failed": 0,
+  "checks": [
+    {
+      "name": "complete: packets_read == manifest",
+      "passed": true,
+      "detail": "{'pending_memory_peak_bytes': 4208, 'pending_memory_settled_peak_bytes': 3184, 'fragment_extra_disk_written_bytes': 0, 'pcap_packets_read': 14}"
+    },
+    {
+      "name": "complete: two messages restored",
+      "passed": true,
+      "detail": ""
+    },
+    {
+      "name": "complete: hex payload for ip_id=1001",
+      "passed": true,
+      "detail": ""
+    },
+    {
+      "name": "complete: hex payload for ip_id=2002",
+      "passed": true,
+      "detail": ""
+    },
+    {
+      "name": "complete: unlimited -> no spill, peak=4208",
+      "passed": true,
+      "detail": "{\"pending_memory_peak_bytes\": 4208, \"pending_memory_settled_peak_bytes\": 3184, \"fragment_extra_disk_written_bytes\": 0, \"pcap_packets_read\": 14}"
+    },
+    {
+      "name": "lowmem(512): spill > 0 and == 7216",
+      "passed": true,
+      "detail": "{\"pending_memory_peak_bytes\": 1136, \"pending_memory_settled_peak_bytes\": 112, \"fragment_extra_disk_written_bytes\": 7216, \"pcap_packets_read\": 14}"
+    },
+    {
+      "name": "lowmem(512): peak == 1136 (post-read checkpoint)",
+      "passed": true,
+      "detail": ""
+    },
+    {
+      "name": "lowmem(512): all complete payloads still restored",
+      "passed": true,
+      "detail": ""
+    },
+    {
+      "name": "lowmem(0): spill == 7216, peak == 1024",
+      "passed": true,
+      "detail": "{\"pending_memory_peak_bytes\": 1024, \"pending_memory_settled_peak_bytes\": 0, \"fragment_extra_disk_written_bytes\": 7216, \"pcap_packets_read\": 14}"
+    },
+    {
+      "name": "missing: packets_read == 10",
+      "passed": true,
+      "detail": ""
+    },
+    {
+      "name": "missing: one complete with exact hex",
+      "passed": true,
+      "detail": ""
+    },
+    {
+      "name": "missing: missing key reported with exactly 3 fields",
+      "passed": true,
+      "detail": "[{\"src\": \"10.20.0.5\", \"dst\": \"10.20.0.6\", \"ip_id\": 4004}]"
+    },
+    {
+      "name": "missing: peak=2508 spill=0",
+      "passed": true,
+      "detail": ""
+    },
+    {
+      "name": "missing+lowmem: complete payload still correct, spill>0",
+      "passed": true,
+      "detail": "{\"pending_memory_peak_bytes\": 1484, \"pending_memory_settled_peak_bytes\": 460, \"fragment_extra_disk_written_bytes\": 4492, \"pcap_packets_read\": 10}"
+    },
+    {
+      "name": "http: /healthz 200",
+      "passed": true,
+      "detail": ""
+    },
+    {
+      "name": "http: complete upload 200",
+      "passed": true,
+      "detail": "{\"request_id\":\"05a7bbb8c103\",\"status\":\"ok\",\"original_pcap\":\"/tmp/pcap-selftest-6_i4e2nz/http-pcaps/05a7bbb8c103_complete.pcap\",\"uploaded_bytes\":10081,\"max_pending_bytes\":null,\"packets_read\":14,\"fragment_packets_seen\":10,\"duplicate_fragments\":2,\"reassembled_count\":2,\"missing_count\":0,\"completed\":[{\"s"
+    },
+    {
+      "name": "http: complete metrics and counts",
+      "passed": true,
+      "detail": ""
+    },
+    {
+      "name": "http: original PCAP persisted byte-identical",
+      "passed": true,
+      "detail": ""
+    },
+    {
+      "name": "http: missing upload 200 + exact key shape",
+      "passed": true,
+      "detail": "{\"request_id\":\"eb0edf1b4cab\",\"status\":\"ok\",\"original_pcap\":\"/tmp/pcap-selftest-6_i4e2nz/http-pcaps/eb0edf1b4cab_missing.pcap\",\"uploaded_bytes\":7075,\"max_pending_bytes\":null,\"packets_read\":10,\"fragment_packets_seen\":7,\"duplicate_fragments\":2,\"reassembled_count\":1,\"missing_count\":1,\"completed\":[{\"src\""
+    },
+    {
+      "name": "http: low-memory form -> spill 7216 / peak 1136 / 2 restored",
+      "passed": true,
+      "detail": "{\"request_id\":\"26daaf53ed24\",\"status\":\"ok\",\"original_pcap\":\"/tmp/pcap-selftest-6_i4e2nz/http-pcaps/26daaf53ed24_complete.pcap\",\"uploaded_bytes\":10081,\"max_pending_bytes\":512,\"packets_read\":14,\"fragment_packets_seen\":10,\"duplicate_fragments\":2,\"reassembled_count\":2,\"missing_count\":0,\"completed\":[{\"sr"
+    },
+    {
+      "name": "http: query limit=0 -> spill 7216",
+      "passed": true,
+      "detail": ""
+    },
+    {
+      "name": "http: negative limit -> 422",
+      "passed": true,
+      "detail": "status=422"
+    },
+    {
+      "name": "http: garbage upload -> 400",
+      "passed": true,
+      "detail": "status=400"
+    }
+  ]
+}

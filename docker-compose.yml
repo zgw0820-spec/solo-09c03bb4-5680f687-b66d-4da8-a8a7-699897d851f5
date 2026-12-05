@@ -1,0 +1,26 @@
+services:
+  pcap-reassembly:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: pcap-udp-reassembly:1.0.0
+    container_name: pcap-udp-reassembly
+    ports:
+      - "${PORT:-8000}:8000"
+    environment:
+      # Per-request cap can still be overridden in each API call.
+      # Leave empty (or unset) for unlimited in-memory pending bytes by default.
+      DEFAULT_MAX_PENDING_BYTES: "${DEFAULT_MAX_PENDING_BYTES:-}"
+      MAX_UPLOAD_BYTES: "${MAX_UPLOAD_BYTES:-104857600}"
+      DATA_DIR: /data
+      TZ: UTC
+    volumes:
+      # Persist original PCAPs (data/pcaps) and transient spill files (data/spill).
+      - ./data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 5s
+      retries: 5
